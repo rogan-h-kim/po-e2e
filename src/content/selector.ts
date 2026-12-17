@@ -1,141 +1,77 @@
+import {
+  computeAccessibleName,
+  getRole,
+  isInaccessible,
+} from "dom-accessibility-api";
 import type { Selector } from "../shared/types";
 
 // ---------------------------------------------------------------------------
 // Accessibility-first selector engine.
 //
 // The whole point (Cake's insight): if an element has a proper role + name,
-// it is stable to target and survives DOM refactors. We compute an approximate
-// ARIA role and accessible name, and only fall back to CSS (with a warning)
-// when accessibility info is missing.
+// it is stable to target and survives DOM refactors. Role and accessible name
+// come from dom-accessibility-api (the library Testing Library uses), so they
+// follow the ARIA / accname specs; we only fall back to text or CSS (with a
+// warning) when that information is missing.
 // ---------------------------------------------------------------------------
 
 const TESTID_ATTRS = ["data-testid", "data-test-id", "data-test", "data-cy"];
 
-/** Approximate the ARIA role (explicit role attr wins, else implicit by tag). */
-export function computeRole(el: Element): string | null {
-  const explicit = el.getAttribute("role");
-  if (explicit) return explicit.trim().split(/\s+/)[0];
+/**
+ * Leave hidden elements (aria-hidden, display:none, visibility:hidden, the
+ * `hidden` attribute, and anything under them) out of role matches, like
+ * getByRole does. Flip to false if a site misuses aria-hidden on visible UI.
+ */
+const EXCLUDE_HIDDEN = true;
 
-  const tag = el.tagName.toLowerCase();
-  switch (tag) {
-    case "button":
-      return "button";
-    case "a":
-      return el.hasAttribute("href") ? "link" : null;
-    case "textarea":
-      return "textbox";
-    case "select":
-      return "combobox";
-    case "img":
-      return "img";
-    case "h1":
-    case "h2":
-    case "h3":
-    case "h4":
-    case "h5":
-    case "h6":
-      return "heading";
-    case "nav":
-      return "navigation";
-    case "input": {
-      const type = (el.getAttribute("type") || "text").toLowerCase();
-      if (["button", "submit", "reset", "image"].includes(type))
-        return "button";
-      if (type === "checkbox") return "checkbox";
-      if (type === "radio") return "radio";
-      if (type === "range") return "slider";
-      if (type === "search") return "searchbox";
-      return "textbox";
-    }
-    default:
-      return null;
-  }
+/** ARIA role: the first token of an explicit `role` attr, else implicit by tag. */
+export function computeRole(el: Element): string | null {
+  return getRole(el);
 }
 
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "checkbox",
+  "radio",
+  "switch",
+  "textbox",
+  "searchbox",
+  "spinbutton",
+  "combobox",
+  "listbox",
+  "option",
+  "slider",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "treeitem",
+]);
+
 const isInteractive = (role: string | null): boolean =>
-  role !== null &&
-  [
-    "button",
-    "link",
-    "checkbox",
-    "radio",
-    "textbox",
-    "combobox",
-    "searchbox",
-    "slider",
-    "tab",
-    "menuitem",
-  ].includes(role);
+  role !== null && INTERACTIVE_ROLES.has(role);
 
 function normalize(text: string | null | undefined): string {
   return (text || "").replace(/\s+/g, " ").trim();
 }
 
-/** Approximate accessible name computation (a practical subset of accname). */
+/**
+ * Accessible name per accname (aria-hidden text is skipped). Text fields
+ * without a name fall back to their placeholder, as Chrome and Playwright do.
+ */
 export function accessibleName(el: Element): string {
-  // 1. aria-label
-  const ariaLabel = el.getAttribute("aria-label");
-  if (normalize(ariaLabel)) return normalize(ariaLabel);
-
-  // 2. aria-labelledby
-  const labelledby = el.getAttribute("aria-labelledby");
-  if (labelledby) {
-    const text = labelledby
-      .split(/\s+/)
-      .map((id) => normalize(el.ownerDocument.getElementById(id)?.textContent))
-      .filter(Boolean)
-      .join(" ");
-    if (text) return text;
-  }
-
+  const name = normalize(computeAccessibleName(el));
+  if (name) return name;
   const tag = el.tagName.toLowerCase();
-
-  // 3. Form controls: associated <label>
-  if (["input", "textarea", "select"].includes(tag)) {
-    const id = el.getAttribute("id");
-    if (id) {
-      const forLabel = el.ownerDocument.querySelector(
-        `label[for="${CSS.escape(id)}"]`,
-      );
-      if (normalize(forLabel?.textContent))
-        return normalize(forLabel!.textContent);
-    }
-    const wrapping = el.closest("label");
-    if (wrapping && normalize(wrapping.textContent))
-      return normalize(wrapping.textContent);
-    // placeholder as a last-resort name for inputs
-    const placeholder = el.getAttribute("placeholder");
-    if (normalize(placeholder)) return normalize(placeholder);
+  if (tag === "input" || tag === "textarea") {
+    return normalize(el.getAttribute("placeholder"));
   }
-
-  // 4. img alt
-  if (tag === "img") {
-    const alt = el.getAttribute("alt");
-    if (normalize(alt)) return normalize(alt);
-  }
-
-  // 5. Text content for name-from-content roles (button/link/heading/etc.)
-  const role = computeRole(el);
-  if (
-    role &&
-    [
-      "button",
-      "link",
-      "heading",
-      "tab",
-      "menuitem",
-      "checkbox",
-      "radio",
-    ].includes(role)
-  ) {
-    if (normalize(el.textContent)) return normalize(el.textContent);
-  }
-
-  // 6. title
-  const title = el.getAttribute("title");
-  if (normalize(title)) return normalize(title);
-
   return "";
+}
+
+function isHidden(el: Element): boolean {
+  return EXCLUDE_HIDDEN && isInaccessible(el);
 }
 
 function getTestId(el: Element): { attr: string; value: string } | null {
@@ -198,9 +134,11 @@ export function generateSelector(el: Element): Selector {
   }
 
   // 2. Role + accessible name - the accessibility-first path.
+  //    A hidden element is skipped here: findElements() would not match it,
+  //    so the selector could never be replayed.
   const role = computeRole(el);
   const name = accessibleName(el);
-  if (role && name) {
+  if (role && name && !isHidden(el)) {
     const selector: Selector = { strategy: "role", role, name };
     disambiguate(selector, el);
     return selector;
@@ -214,6 +152,9 @@ export function generateSelector(el: Element): Selector {
     if (!role) {
       selector.warning =
         "접근성 role이 없는 요소예요. 버튼/링크라면 적절한 태그나 role을 지정하면 더 안정적입니다.";
+    } else if (!name) {
+      selector.warning =
+        `접근성 role(${role})은 있지만 이름이 없어 글자로 특정했어요. aria-label 등으로 이름을 지정하면 더 안정적입니다.`;
     }
     return selector;
   }
@@ -259,12 +200,11 @@ export function findElements(selector: Selector): Element[] {
       const out: Element[] = [];
       const all = document.querySelectorAll("*");
       all.forEach((node) => {
-        if (
-          computeRole(node) === selector.role &&
-          accessibleName(node) === selector.name
-        ) {
-          out.push(node);
-        }
+        // Cheapest check first: the name and visibility computations walk
+        // the subtree / ancestors, so only run them on role matches.
+        if (computeRole(node) !== selector.role) return;
+        if (isHidden(node)) return;
+        if (accessibleName(node) === selector.name) out.push(node);
       });
       return out;
     }

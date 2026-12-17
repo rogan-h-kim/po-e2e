@@ -59,6 +59,16 @@ const ROLE_LABELS: Record<string, string> = {
   heading: '제목',
   tab: '탭',
   img: '이미지',
+  spinbutton: '숫자 입력창',
+  switch: '스위치',
+  slider: '슬라이더',
+  listbox: '목록',
+  option: '옵션',
+  menuitem: '메뉴 항목',
+  menuitemcheckbox: '메뉴 항목',
+  menuitemradio: '메뉴 항목',
+  treeitem: '트리 항목',
+  dialog: '대화상자',
 };
 
 function roleLabel(role: string): string {
